@@ -1,0 +1,81 @@
+name: Commit Email Check
+
+on:
+  workflow_call:
+    inputs:
+      allowed-domains:
+        description: Space-separated list of allowed personal email domains
+        required: false
+        type: string
+        default: >-
+          gmail.com googlemail.com hotmail.com live.com
+          yahoo.com icloud.com me.com proton.me protonmail.com
+
+permissions:
+  contents: read
+
+jobs:
+  check-commit-emails:
+    name: Reject Work Email Commits
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check PR commit emails
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          ALLOWED_DOMAINS: ${{ inputs.allowed-domains }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Skipping: workflow only enforces commit emails on pull_request events."
+            exit 0
+          fi
+
+          git fetch --no-tags --prune origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          MERGE_BASE=$(git merge-base "origin/${BASE_REF}" HEAD)
+
+          # Verification: confirm how many PR-only commits are in scope
+          echo "Checking commits in range ${MERGE_BASE:0:8}..HEAD ($(git rev-list --count "${MERGE_BASE}..HEAD") commits)"
+
+          VIOLATIONS=0
+
+          is_personal_email() {
+            local domain
+            domain=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/.*@//')
+
+            for allowed in $ALLOWED_DOMAINS; do
+              if [ "$domain" = "$allowed" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          check_email() {
+            local short_sha="$1" role="$2" email="$3"
+
+            if ! is_personal_email "$email"; then
+              echo "::error::Commit $short_sha has a work $role email: $email"
+              VIOLATIONS=$((VIOLATIONS + 1))
+            fi
+          }
+
+          while IFS='|' read -r sha author_email committer_email; do
+            check_email "${sha:0:8}" "author" "$author_email"
+            check_email "${sha:0:8}" "committer" "$committer_email"
+          done < <(git log --no-merges --format='%H|%ae|%ce' "${MERGE_BASE}..HEAD")
+
+          if [ "$VIOLATIONS" -gt 0 ]; then
+            echo "Found $VIOLATIONS work email address(es) in PR commits."
+            exit 1
+          fi
+
+          echo "All PR commit emails are personal."
